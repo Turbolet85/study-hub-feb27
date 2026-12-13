@@ -1,4 +1,4 @@
-const CACHE_NAME = 'mci-study-hub-v2';
+const CACHE_NAME = 'mci-study-hub-v3';
 const ASSETS = [
   './',
   './index.html',
@@ -6,7 +6,9 @@ const ASSETS = [
   './app.js',
   './data/bundle.js',
   './manifest.json',
-  './icon.svg'
+  './icon.svg',
+  './apple-touch-icon.png',
+  './icon-512.png'
 ];
 
 self.addEventListener('install', (event) => {
