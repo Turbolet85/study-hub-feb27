@@ -33,13 +33,16 @@
   // UI transient state
   const ui = {
     tab: state.lastTab || 'plan',
+    activeLessonDayId: null,
+    lessonMicro: {},      // secId -> pickedIdx
+    lessonOralOpen: {},   // oralId -> true
     notesSubject: DATA.subjects[0].id,
     notesDocId: DATA.subjects[0].docs[0].id,
     notesSearch: '',
     quizSubject: DATA.subjects[0].id,
     quizTopic: 'ALL',
-    quizMode: 'practice', // practice | exam | wrong
-    quizSession: null,    // { list, idx, selected: Set, checked, score, maxScore, results: [], startTs, timeLimitSec }
+    quizMode: 'practice', // practice | exam | wrong | lesson
+    quizSession: null,    // { list, idx, selected: Set, checked, results: [], startTs, returnToDayId }
     oralSubject: DATA.subjects[0].id,
     oralExaminer: 'ALL',
     oralFilter: 'ALL',    // ALL | need | solid
@@ -200,8 +203,300 @@
     return { mcTotal, mcOk, mcErr, oralTotal, oralSolid, pct };
   }
 
-  // ==================== TAB 1: PLAN ====================
+  // ==================== TAB 1: PLAN & INTERACTIVE DAILY LESSONS ====================
+  function openLesson(dayId) {
+    stopOralTimer();
+    ui.activeLessonDayId = dayId;
+    ui.tab = 'plan';
+    document.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'plan'));
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    renderLesson(dayId);
+  }
+
+  function startLessonQuiz(subjectId, quizIds, returnDayId) {
+    const subj = getSubject(subjectId);
+    const idSet = new Set(quizIds);
+    const pool = subj.mc.filter((q) => idSet.has(q.id));
+    if (!pool.length) return;
+    ui.quizSubject = subjectId;
+    ui.quizMode = 'lesson';
+    ui.quizSession = {
+      subject: subj,
+      mode: 'lesson',
+      list: pool,
+      idx: 0,
+      selected: new Set(),
+      checked: false,
+      results: [],
+      startTs: Date.now(),
+      returnToDayId: returnDayId,
+    };
+    ui.tab = 'quiz';
+    document.querySelectorAll('[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'quiz'));
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    renderActiveQuiz();
+  }
+
+  function renderLesson(dayId) {
+    stopOralTimer();
+    const dayIdx = DATA.planDays.findIndex((d) => d.id === dayId);
+    const day = DATA.planDays[dayIdx] || DATA.planDays[0];
+    const lesson = (DATA.lessons && DATA.lessons[day.id]) || null;
+    const isDone = !!state.planDone[day.id];
+    const nextDay = DATA.planDays[dayIdx + 1] || null;
+
+    if (!lesson) {
+      // Smart fallback for days not yet converted into full visual lessons
+      const guessSubj = day.subjects.includes('Acc') ? 'accounting2'
+        : day.subjects.includes('DT') ? 'decision_theory'
+        : day.subjects.includes('I&F') ? 'investment_finance'
+        : 'marketing_sales';
+      app.innerHTML = `
+        <div class="row between" style="margin-bottom:12px">
+          <button class="btn sm" id="les-back">← К плану</button>
+          <span class="pill">${esc(day.date)} (${esc(day.dow)}) · День ${dayIdx + 1}/${DATA.planDays.length}</span>
+        </div>
+        <div class="card lesson-hero">
+          <div class="row" style="margin-bottom:6px">
+            <span class="pill">${esc(day.effort)}</span>
+            <span class="pill">${esc(day.subjects)}</span>
+            ${day.mobile ? '<span class="pill blue">📱 Мобильный режим (Норвегия)</span>' : ''}
+          </div>
+          <h1>${esc(day.date)} · ${esc(day.subjects)}</h1>
+          <div style="font-size:14.5px;margin-top:8px">${inlineMd(day.tasks)}</div>
+          <p class="muted" style="margin-top:12px">✨ Подробный визуальный урок для этого дня добавим после твоих комментариев по Дню 1! А пока можно сразу перейти к материалам курса:</p>
+          <div class="row" style="margin-top:10px">
+            <button class="btn primary sm" onclick="window.__go('notes','${guessSubj}')">📚 Конспект</button>
+            <button class="btn sm" onclick="window.__go('quiz','${guessSubj}')">🎯 Квиз</button>
+            <button class="btn sm" onclick="window.__go('oral','${guessSubj}')">🎙️ Комиссия</button>
+          </div>
+        </div>
+        <div class="card">
+          <button id="les-toggle-done" class="btn ${isDone ? 'good' : 'primary'} full">${isDone ? '✅ День отмечен выполненным (нажми, чтобы снять)' : '✓ Отметить день выполненным'}</button>
+        </div>
+      `;
+      document.getElementById('les-back').addEventListener('click', () => { ui.activeLessonDayId = null; renderPlan(); });
+      document.getElementById('les-toggle-done').addEventListener('click', () => {
+        if (state.planDone[day.id]) delete state.planDone[day.id];
+        else state.planDone[day.id] = true;
+        saveState();
+        renderLesson(day.id);
+      });
+      return;
+    }
+
+    const subj = getSubject(lesson.subjectId);
+    const quizIds = lesson.quizIds || [];
+    const quizDone = quizIds.filter((qid) => state.mcCorrect[qid]).length;
+    const oralIds = lesson.oralIds || [];
+    const oralCards = oralIds.map((oid) => subj.oral.find((o) => o.id === oid)).filter(Boolean);
+    const oralDone = oralCards.filter((o) => state.oralStatus[o.id] === 'solid').length;
+
+    const sectionsHtml = (lesson.sections || []).map((sec) => {
+      const bodyHtml = renderMarkdown(sec.body || '').html;
+      const svgHtml = sec.svg ? `<div class="svg-frame">${sec.svg}</div>` : '';
+      const formulasHtml = (sec.formulas || []).map((f) => `
+        <div class="formula-card">
+          <div class="formula-name">📐 ${esc(f.name)}</div>
+          <div class="formula-eq">${esc(f.formula)}</div>
+          <div class="formula-en"><b>🗣 Как сказать комиссии на EN:</b> ${esc(f.enExplain)}</div>
+          <div class="formula-trap"><b>⚠️ Ловушка:</b> ${esc(f.trap)}</div>
+        </div>
+      `).join('');
+      const calloutHtml = sec.callout
+        ? `<div class="callout ${sec.callout.type || 'info'}"><div class="callout-title">${esc(sec.callout.title)}</div><div>${inlineMd(sec.callout.text)}</div></div>`
+        : '';
+
+      let microHtml = '';
+      if (sec.microcheck) {
+        const picked = ui.lessonMicro[sec.id];
+        const answered = picked !== undefined;
+        const mopts = sec.microcheck.options.map((opt, idx) => {
+          let cls = '';
+          if (answered) {
+            if (idx === sec.microcheck.correct) cls = 'ok';
+            else if (idx === picked) cls = 'bad';
+          }
+          return `<button class="mc-opt ${cls}" data-micro="${sec.id}" data-midx="${idx}">${esc(opt)}</button>`;
+        }).join('');
+        microHtml = `
+          <div class="microcheck">
+            <div class="microcheck-q">⚡ ${esc(sec.microcheck.q)}</div>
+            ${mopts}
+            ${answered ? `<div class="mc-exp">${picked === sec.microcheck.correct ? '✅ ' : '❌ '}${inlineMd(sec.microcheck.explain)}</div>` : ''}
+          </div>
+        `;
+      }
+
+      return `
+        <section class="lesson-sec">
+          <span class="pill blue">${esc(sec.badge)}</span>
+          <h2>${esc(sec.title)}</h2>
+          <p class="lesson-lead">${esc(sec.lead)}</p>
+          ${svgHtml}
+          <div class="md-body">${bodyHtml}</div>
+          ${formulasHtml}
+          ${calloutHtml}
+          ${microHtml}
+        </section>
+      `;
+    }).join('');
+
+    const casesHtml = (lesson.workedCases || []).map((wc) => `
+      <div class="case-card">
+        <h3 style="margin:0 0 6px;font-size:15.5px;color:var(--accent)">✍️ ${esc(wc.title)}</h3>
+        <div class="muted" style="margin-bottom:8px">${inlineMd(wc.intro)}</div>
+        ${wc.steps.map((st) => `<div class="case-step">${inlineMd(st)}</div>`).join('')}
+      </div>
+    `).join('');
+
+    const oralHtml = oralCards.map((c, idx) => {
+      const opened = !!ui.lessonOralOpen[c.id];
+      const st = state.oralStatus[c.id] || '';
+      const stBadge = st === 'solid' ? '<span class="pill green">🟢 Уверенно</span>'
+        : st === 'unsure' ? '<span class="pill yellow">🟡 Неуверенно</span>'
+        : st === 'again' ? '<span class="pill red">🔴 Повторить</span>'
+        : '<span class="pill">Не пройдено</span>';
+      return `
+        <div class="inline-oral">
+          <div class="row between" style="margin-bottom:6px">
+            <span class="pill blue">Вопрос ${idx + 1}/${oralCards.length} · ${esc(c.examiner)}</span>
+            ${stBadge}
+          </div>
+          <div style="font-weight:700;font-size:14.5px;margin-bottom:8px">${esc(c.q)}</div>
+          ${!opened
+            ? `<button class="btn sm primary" data-open-oral="${c.id}">👁 Показать эталон на EN + Follow-up комиссии</button>`
+            : `
+              <div class="oral-answer" style="margin-top:8px">${inlineMd(c.modelAnswer)}</div>
+              ${c.keywords && c.keywords.length ? `<div class="kw-wrap">${c.keywords.map((k) => `<span class="kw">🔑 ${esc(k)}</span>`).join('')}</div>` : ''}
+              ${c.trap ? `<div class="trap-box"><b>⚠️ Ловушка:</b> ${esc(c.trap)}</div>` : ''}
+              <div class="row" style="margin-top:10px;display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px">
+                <button class="btn sm bad" data-lrate="${c.id}" data-val="again">🔴 Повторить</button>
+                <button class="btn sm warn" data-lrate="${c.id}" data-val="unsure">🟡 Неуверенно</button>
+                <button class="btn sm good" data-lrate="${c.id}" data-val="solid">🟢 Уверенно</button>
+              </div>
+            `
+          }
+        </div>
+      `;
+    }).join('');
+
+    const extrasHtml = (lesson.laptopExtras && lesson.laptopExtras.length)
+      ? `<details class="card"><summary style="cursor:pointer;font-weight:700">💻 Доп. практика на ноутбуке (по желанию, для Excel)</summary><ul style="margin-top:8px;padding-left:18px;font-size:13px;color:var(--muted)">${lesson.laptopExtras.map((f) => `<li style="margin:6px 0"><code>${esc(f)}</code></li>`).join('')}</ul></details>`
+      : '';
+
+    app.innerHTML = `
+      <div class="row between" style="margin-bottom:12px">
+        <button class="btn sm" id="les-back">← К плану</button>
+        <div class="row">
+          <span class="pill blue">День ${dayIdx + 1} из ${DATA.planDays.length}</span>
+          ${isDone ? '<span class="pill green">✅ Выполнен</span>' : ''}
+        </div>
+      </div>
+
+      <div class="card lesson-hero">
+        <div class="row" style="margin-bottom:6px">
+          <span class="pill red">${esc(subj.badge)}</span>
+          <span class="pill">${esc(day.date)} (${esc(day.dow)})</span>
+        </div>
+        <h1>${esc(lesson.title)}</h1>
+        <div class="muted" style="color:#cbd5e1">${esc(lesson.subtitle)}</div>
+        <div class="muted" style="margin-top:6px;color:#bae6fd">⏱ ${esc(lesson.duration)}</div>
+        <div style="margin-top:12px;font-weight:800;font-size:13px;color:#7dd3fc">ЧТО ТЫ БУДЕШЬ ЧЁТКО ПОНИМАТЬ ПОСЛЕ ЭТОГО УРОКА:</div>
+        <ul class="outcomes-list">
+          ${(lesson.outcomes || []).map((o) => `<li><span>✓</span><span>${esc(o)}</span></li>`).join('')}
+        </ul>
+      </div>
+
+      ${sectionsHtml}
+
+      <div class="card">
+        <span class="pill green">Практика на реальных цифрах</span>
+        <h2 style="margin:8px 0 12px;font-size:18px">Разобранные кейсы дня</h2>
+        ${casesHtml}
+      </div>
+
+      <div class="card" style="border-color:rgba(56,189,248,0.45)">
+        <div class="row between" style="margin-bottom:8px">
+          <h2 style="margin:0;font-size:17px">🎯 Мини-квиз Дня (${quizIds.length} вопросов)</h2>
+          <span class="pill ${quizDone === quizIds.length ? 'green' : 'blue'}">${quizDone}/${quizIds.length} верно</span>
+        </div>
+        <p class="muted" style="margin-top:0">Все вопросы строго по сегодняшним темам (Single vs Consolidated, 7 дефицитов, Window Dressing, Horizontal & Vertical Apple FY2025, Common-Size Benchmarking).</p>
+        <div class="progress-bar" style="margin-bottom:12px"><div class="progress-fill" style="width:${Math.round((quizDone / Math.max(1, quizIds.length)) * 100)}%;background:var(--accent)"></div></div>
+        <button id="les-start-quiz" class="btn primary full">▶ Пройти квиз Дня (${quizIds.length} вопросов)</button>
+      </div>
+
+      <div class="card" style="border-color:rgba(129,140,248,0.45)">
+        <div class="row between" style="margin-bottom:6px">
+          <h2 style="margin:0;font-size:17px">🎙️ Устная проверка понимания (${oralCards.length} вопроса)</h2>
+          <div class="row">
+            <span id="oral-timer" class="timer-box" style="font-size:15px">1:30</span>
+            <button id="btn-timer" class="btn sm">▶ 90с</button>
+          </div>
+        </div>
+        <p class="muted" style="margin-top:0">Статус: <b>${oralDone}/${oralCards.length} уверенно</b>. Запусти таймер 90с, ответь на вопрос вслух на английском, затем открой эталон и проверь себя на доп. вопросе комиссии!</p>
+        ${oralHtml}
+      </div>
+
+      ${extrasHtml}
+
+      <div class="card">
+        <button id="les-toggle-done" class="btn ${isDone ? 'good' : 'primary'} full" style="margin-bottom:10px">
+          ${isDone ? '✅ День выполнен! (нажми, чтобы снять отметку)' : '✅ Завершить и отметить этот день выполненным'}
+        </button>
+        <div class="row between">
+          <button id="les-back-bottom" class="btn sm">← Все 53 дня</button>
+          ${nextDay ? `<button id="les-next" class="btn sm">Следующий день (${esc(nextDay.date)}) →</button>` : ''}
+        </div>
+      </div>
+    `;
+
+    document.getElementById('les-back').addEventListener('click', () => { ui.activeLessonDayId = null; renderPlan(); });
+    document.getElementById('les-back-bottom').addEventListener('click', () => { ui.activeLessonDayId = null; renderPlan(); });
+    const nx = document.getElementById('les-next');
+    if (nx) nx.addEventListener('click', () => openLesson(nextDay.id));
+
+    app.querySelectorAll('[data-micro]').forEach((b) =>
+      b.addEventListener('click', () => {
+        ui.lessonMicro[b.dataset.micro] = Number(b.dataset.midx);
+        renderLesson(day.id);
+      })
+    );
+
+    document.getElementById('les-start-quiz').addEventListener('click', () =>
+      startLessonQuiz(lesson.subjectId, quizIds, day.id)
+    );
+
+    const tBtn = document.getElementById('btn-timer');
+    if (tBtn) tBtn.addEventListener('click', startOralTimer);
+
+    app.querySelectorAll('[data-open-oral]').forEach((b) =>
+      b.addEventListener('click', () => {
+        ui.lessonOralOpen[b.dataset.openOral] = true;
+        renderLesson(day.id);
+      })
+    );
+    app.querySelectorAll('[data-lrate]').forEach((b) =>
+      b.addEventListener('click', () => {
+        state.oralStatus[b.dataset.lrate] = b.dataset.val;
+        saveState();
+        renderLesson(day.id);
+      })
+    );
+
+    document.getElementById('les-toggle-done').addEventListener('click', () => {
+      if (state.planDone[day.id]) delete state.planDone[day.id];
+      else state.planDone[day.id] = true;
+      saveState();
+      renderLesson(day.id);
+    });
+  }
+
   function renderPlan() {
+    if (ui.activeLessonDayId) {
+      renderLesson(ui.activeLessonDayId);
+      return;
+    }
     const todayIso = new Date().toISOString().slice(0, 10);
     const doneDays = DATA.planDays.filter((d) => state.planDone[d.id]).length;
     const totalDays = DATA.planDays.length;
@@ -210,6 +505,7 @@
       DATA.planDays.find((d) => d.iso === todayIso) ||
       DATA.planDays.find((d) => !state.planDone[d.id]) ||
       DATA.planDays[0];
+    const todayHasLesson = !!(DATA.lessons && DATA.lessons[todayEntry.id]);
 
     const examCards = DATA.subjects.map((s) => {
       const st = subjectStats(s);
@@ -238,7 +534,6 @@
       `;
     }).join('');
 
-    // Group plan days by block
     const blocks = [];
     const seen = new Map();
     for (const d of DATA.planDays) {
@@ -255,19 +550,22 @@
       const items = b.days.map((d) => {
         const checked = !!state.planDone[d.id];
         const isToday = d.iso === todayIso;
+        const hasRich = !!(DATA.lessons && DATA.lessons[d.id]);
         return `
-          <label class="day-item ${checked ? 'done' : ''} ${isToday ? 'today' : ''}">
-            <input type="checkbox" class="day-check" data-day="${d.id}" ${checked ? 'checked' : ''} />
+          <div class="day-item clickable ${checked ? 'done' : ''} ${isToday ? 'today' : ''} ${hasRich ? 'has-lesson' : ''}" data-open-day="${d.id}">
+            <div style="font-size:18px;line-height:1.2;margin-top:2px">${checked ? '✅' : hasRich ? '✨' : '○'}</div>
             <div style="flex:1">
               <div class="day-meta">
                 <span class="pill ${isToday ? 'blue' : ''}">${esc(d.date)} (${esc(d.dow)})</span>
                 <span class="pill">${esc(d.effort)}</span>
                 <span class="pill">${esc(d.subjects)}</span>
+                ${hasRich ? '<span class="pill green">Интерактивный урок</span>' : ''}
                 ${d.mobile ? '<span class="pill blue">📱 Норвегия</span>' : ''}
               </div>
               <div class="day-text">${inlineMd(d.tasks)}</div>
             </div>
-          </label>
+            <div class="day-open-arrow">›</div>
+          </div>
         `;
       }).join('');
       return `
@@ -282,35 +580,32 @@
     app.innerHTML = `
       <div class="card today-card">
         <div class="row between" style="margin-bottom:6px">
-          <span class="pill blue">🔥 ТЕКУЩАЯ ЗАДАЧА (${esc(todayEntry.date)} · ${esc(todayEntry.dow)})</span>
+          <span class="pill blue">🔥 БЛИЖАЙШИЙ УРОК (${esc(todayEntry.date)} · ${esc(todayEntry.dow)})</span>
           <span class="pill">${doneDays}/${totalDays} дней выполнено</span>
         </div>
         <div class="row" style="margin-bottom:6px">
           <span class="pill">${esc(todayEntry.effort)}</span>
           <span class="pill">${esc(todayEntry.subjects)}</span>
+          ${todayHasLesson ? '<span class="pill green">✨ Полный визуальный урок готов</span>' : ''}
         </div>
-        <div style="font-size:14.5px">${inlineMd(todayEntry.tasks)}</div>
+        <div style="font-size:14.5px;margin-bottom:12px">${inlineMd(todayEntry.tasks)}</div>
+        <button id="btn-open-today" class="btn primary full">▶ Открыть урок дня (${esc(todayEntry.date)})</button>
       </div>
 
       <div class="grid-2" style="margin-bottom:16px">${examCards}</div>
 
       <div class="card">
         <div class="row between">
-          <h2 style="margin:0;font-size:17px">📅 Полный трекер на 53 дня</h2>
-          <span class="muted">Жми на день, чтобы отметить</span>
+          <h2 style="margin:0;font-size:17px">📅 Полный план на 53 дня</h2>
+          <span class="muted">Нажми на день → откроется урок</span>
         </div>
         ${planHtml}
       </div>
     `;
 
-    app.querySelectorAll('.day-check').forEach((el) => {
-      el.addEventListener('change', (e) => {
-        const id = e.target.dataset.day;
-        if (e.target.checked) state.planDone[id] = true;
-        else delete state.planDone[id];
-        saveState();
-        renderPlan();
-      });
+    document.getElementById('btn-open-today').addEventListener('click', () => openLesson(todayEntry.id));
+    app.querySelectorAll('[data-open-day]').forEach((el) => {
+      el.addEventListener('click', () => openLesson(el.dataset.openDay));
     });
   }
 
@@ -540,7 +835,12 @@
           </div>
         `).join('')}
       `;
-      document.getElementById('q-back').addEventListener('click', () => { ui.quizSession = null; renderQuiz(); });
+      document.getElementById('q-back').addEventListener('click', () => {
+        const ret = ses.returnToDayId;
+        ui.quizSession = null;
+        if (ret) openLesson(ret);
+        else renderQuiz();
+      });
       const re = document.getElementById('q-retry-err');
       if (re) re.addEventListener('click', () => { ui.quizSession = null; startQuiz('wrong'); });
       return;
@@ -605,7 +905,12 @@
       </div>
     `;
 
-    document.getElementById('q-quit').addEventListener('click', () => { ui.quizSession = null; renderQuiz(); });
+    document.getElementById('q-quit').addEventListener('click', () => {
+      const ret = ses.returnToDayId;
+      ui.quizSession = null;
+      if (ret) openLesson(ret);
+      else renderQuiz();
+    });
 
     if (!ses.checked) {
       app.querySelectorAll('[data-opt]').forEach((b) =>
@@ -887,6 +1192,7 @@
   // ==================== NAVIGATION & BOOT ====================
   function setTab(tab) {
     stopOralTimer();
+    if (tab === 'plan') ui.activeLessonDayId = null;
     ui.tab = tab;
     state.lastTab = tab;
     saveState();
@@ -901,6 +1207,7 @@
     else if (tab === 'sync') renderSync();
   }
 
+  window.__openLesson = openLesson;
   window.__go = (tab, subjId) => {
     if (tab === 'notes') {
       ui.notesSubject = subjId;
